@@ -279,6 +279,8 @@ export interface DrizzleSyncRepository<
     scopeId: string;
   }): Promise<DrizzleSyncStatusResponse<DrizzleSyncTableName<TTables>>>;
   readonly tableNames: readonly DrizzleSyncTableName<TTables>[];
+  /** The table config map as passed at creation (exposes buildRow per table). */
+  readonly tables: TTables;
 }
 
 function nowIso(): string {
@@ -497,6 +499,7 @@ export function createDrizzleSyncRepository<
 
   return {
     tableNames,
+    tables: options.tables,
 
     async applyPushChanges(input) {
       const updatedAt = new Date(input.syncUpdatedAt).toISOString();
