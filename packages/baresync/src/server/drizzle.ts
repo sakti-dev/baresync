@@ -187,6 +187,45 @@ function batchFn(
  * Execute sync statements in collection order via one driver call when the
  * dialect supports batching, otherwise by awaiting each builder.
  */
+/**
+ * Dead-IoContext circuit breaker. A canceled workerd request can leave the
+ * shared libsql client's internal promise state permanently unsettled; every
+ * later request then hangs forever with 1101. Racing each statement run
+ * against a timer turns that eternal hang into a bounded timeout plus an
+ * `onDbTimeout` hook (typically: swap in a fresh DB client), after which the
+ * request fails fast and the client's next poll succeeds.
+ */
+let dbGuard: { timeoutMs: number; onTimeout: () => void } | null = null;
+
+export function configureSyncDbGuard(config: {
+  timeoutMs: number;
+  onTimeout: () => void;
+}): void {
+  dbGuard = config;
+}
+
+function raceWithGuard(promise: Promise<unknown>): Promise<unknown> {
+  const guard = dbGuard;
+  if (!guard) {
+    return promise;
+  }
+  return Promise.race([
+    promise,
+    new Promise<never>((_resolve, reject) => {
+      const timer = setTimeout(() => {
+        guard.onTimeout();
+        reject(
+          new Error(
+            `sync_db_timeout: DB call exceeded ${guard.timeoutMs}ms — client state reset`
+          )
+        );
+      }, guard.timeoutMs);
+      // Do NOT let the timer keep the request alive after settlement.
+      promise.finally(() => clearTimeout(timer)).catch(() => undefined);
+    }),
+  ]);
+}
+
 async function runSyncStatements(
   db: unknown,
   queries: SyncQuery<unknown>[]
@@ -196,11 +235,11 @@ async function runSyncStatements(
   }
   const batch = batchFn(db);
   if (batch) {
-    return await batch(queries);
+    return (await raceWithGuard(batch(queries))) as unknown[];
   }
   const results: unknown[] = [];
   for (const query of queries) {
-    results.push(await query);
+    results.push(await raceWithGuard(Promise.resolve(query)));
   }
   return results;
 }
