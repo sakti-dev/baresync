@@ -3,11 +3,14 @@ use crate::error::SyncError;
 
 pub async fn run_garbage_collection(
     db: &DbClient,
+    // Upsert order (parents first). Deletion must walk it REVERSED:
+    // children hard-delete before the parents they reference, or FK
+    // constraints fail on the parent delete.
     tables: &[String],
     _scope_id: &str,
 ) -> Result<usize, SyncError> {
     let mut total_deleted = 0;
-    for table in tables {
+    for table in tables.iter().rev() {
         let result = db
             .execute(
                 &format!(
@@ -41,6 +44,36 @@ mod tests {
         .await
         .unwrap();
         db
+    }
+
+    // Regression: GC must hard-delete children before the parents they
+    // reference (FK), even though `tables` arrives in upsert order.
+    #[tokio::test]
+    async fn gc_deletes_children_before_parents() {
+        let db = test_pool().await;
+        db.execute("CREATE TABLE parents (id TEXT PRIMARY KEY, deleted_at TEXT, is_synced INTEGER NOT NULL DEFAULT 0)", vec![]).await.unwrap();
+        db.execute("CREATE TABLE children (id TEXT PRIMARY KEY, parent_id TEXT NOT NULL REFERENCES parents(id), deleted_at TEXT, is_synced INTEGER NOT NULL DEFAULT 0)", vec![]).await.unwrap();
+        db.execute("INSERT INTO parents (id, deleted_at, is_synced) VALUES ('p1', '2026-01-01', 1)", vec![]).await.unwrap();
+        db.execute("INSERT INTO children (id, parent_id, deleted_at, is_synced) VALUES ('c1', 'p1', '2026-01-01', 1)", vec![]).await.unwrap();
+        // Upsert order: parent first. Deletion walks it reversed.
+        let deleted = super::run_garbage_collection(
+            &db,
+            &["parents".to_string(), "children".to_string()],
+            "scope-1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(deleted, 2);
+        let parents_left = db
+            .query("SELECT COUNT(*) FROM parents", vec![])
+            .await
+            .unwrap();
+        let children_left = db
+            .query("SELECT COUNT(*) FROM children", vec![])
+            .await
+            .unwrap();
+        assert_eq!(parents_left[0].values[0].as_i64().unwrap(), 0);
+        assert_eq!(children_left[0].values[0].as_i64().unwrap(), 0);
     }
 
     #[tokio::test]
